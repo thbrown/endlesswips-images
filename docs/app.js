@@ -4,6 +4,27 @@ const CONFIG = window.CONFIG;
 
 let idToken = null;
 
+// ---- Remembering the sign-in ----------------------------------------------
+// Google's token lasts an hour. Keeping it means a refresh or a new tab doesn't ask again until then.
+
+const TOKEN_KEY = 'google-id-token';
+let renewTimer;
+
+// Decoded for display and for the expiry time only. The server is what verifies the token.
+function decodeToken(token) {
+  const base64 = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+  return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))));
+}
+
+function rememberedToken() {
+  try {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (token && decodeToken(token).exp * 1000 > Date.now() + 60000) return token;
+    localStorage.removeItem(TOKEN_KEY);
+  } catch (_) {}
+  return null;
+}
+
 // ---- Google Sign-In -------------------------------------------------------
 
 // Initialize GSI once the library script has loaded
@@ -17,14 +38,23 @@ window.addEventListener('load', () => {
     document.getElementById('g_id_signin'),
     { type: 'standard', size: 'large', theme: 'filled_black', text: 'sign_in_with' }
   );
-  google.accounts.id.prompt(); // triggers silent auto-login check
+  const token = rememberedToken();
+  if (token) handleCredentialResponse({ credential: token });
+  else google.accounts.id.prompt(); // triggers silent auto-login check
 });
 
 window.handleCredentialResponse = function (response) {
+  const renewing = idToken !== null;
   idToken = response.credential;
+  try {
+    localStorage.setItem(TOKEN_KEY, idToken);
+  } catch (_) {}
 
-  // Decode JWT payload (not for security — server verifies; just for display)
-  const payload = JSON.parse(atob(idToken.split('.')[1]));
+  const payload = decodeToken(idToken);
+  // Ask Google for a new token just before this one runs out
+  clearTimeout(renewTimer);
+  renewTimer = setTimeout(() => google.accounts.id.prompt(), payload.exp * 1000 - Date.now() - 30000);
+  if (renewing) return; // the page is already showing
 
   document.getElementById('signin-btn').classList.add('hidden');
   document.getElementById('user-info').classList.remove('hidden');
@@ -41,6 +71,10 @@ window.handleCredentialResponse = function (response) {
 
 window.signOut = function () {
   google.accounts.id.disableAutoSelect();
+  clearTimeout(renewTimer);
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+  } catch (_) {}
   idToken = null;
   document.getElementById('user-info').classList.add('hidden');
   document.getElementById('signin-btn').classList.remove('hidden');
@@ -58,6 +92,7 @@ async function loadImages() {
     const res = await fetch(CONFIG.ADMIN_URL_LIST, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
+    if (res.status === 401) return signOut(); // expired, or not an allowed account
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const images = await res.json();
 
